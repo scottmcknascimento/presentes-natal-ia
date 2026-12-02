@@ -12,8 +12,9 @@ st.set_page_config(
 
 st.title("🎄 Recomendador de Presentes de Natal com Machine Learning")
 st.markdown(
-    "Informe o perfil da pessoa e os filtros desejados para o **Random Forest** recomendar os "
-    "**3 melhores presentes** com buscas otimizadas por preço, avaliações e relevância."
+    "Informe o perfil da pessoa e os filtros desejados para o **Random Forest**"
+    " recomendar os **3 melhores presentes** abrindo as lojas já filtradas"
+    " por preço e estrelas."
 )
 
 st.divider()
@@ -123,216 +124,260 @@ CATALOGO = {
 }
 
 
+# Mapeamento dos IDs reais lidos pelo front-end (JS) da Amazon Brasil para o filtro de Estrelas
+AMAZON_ESTRELAS_PARAM = {
+    "5 Estrelas": "rh=p_72%3A17833786011&s=review-rank",  # 4+ estrelas ordenado pelas melhores notas
+    "4 Estrelas ou mais": "rh=p_72%3A17833786011",
+    "3 Estrelas ou mais": "rh=p_72%3A17833785011",
+    "2 Estrelas ou mais": "rh=p_72%3A17833784011",
+    "1 Estrela ou mais": "rh=p_72%3A17833783011",
+}
+
+# Mapeamento dos sufixos de filtro de Estrelas do Mercado Livre Brasil
+ML_ESTRELAS_SUFIXO = {
+    "5 Estrelas": "_Calificacion_5",
+    "4 Estrelas ou mais": "_Calificacion_4",
+    "3 Estrelas ou mais": "_Calificacion_3",
+    "2 Estrelas ou mais": "_Calificacion_2",
+    "1 Estrela ou mais": "_Calificacion_1",
+}
+
+
 def gerar_links_busca_avancada(
     termo_base: str,
     genero: str,
     filtro_extra: str,
     faixa_preco: tuple,
     avaliacao: str,
-    mais_vendido: bool,
-    recomendado: bool,
-    tentativa: int = 1
+    tentativa: int = 1,
 ):
-    """
-    Monta URLs inteligentes estruturadas com filtros de preço, avaliações, mais vendido e
-    lógica de expansão (fallback) caso os filtros iniciais sejam restritivos demais.
-    """
-    partes = [termo_base, genero.lower()]
+  """Monta URLs com parâmetros nativos que ativam os filtros de Estrelas e Preço
 
-    if filtro_extra.strip():
-        partes.append(filtro_extra.strip())
+  diretamente na interface do site (Amazon e Mercado Livre), com suporte a
+  expansão.
+  """
+  partes = [termo_base, genero.lower()]
 
-    # Tratamento de preço com expansão progressiva em caso de tentativa de alargamento
-    min_p, max_p = faixa_preco
-    if tentativa == 2:
-        # Alarga a faixa de preço em 30% para baixo e para cima
-        min_p = max(0, min_p * 0.7)
-        max_p = max_p * 1.4
-        partes.append(f"ate {int(max_p)} reais")
-    elif tentativa >= 3:
-        # Expansão ampla caso ainda precise encontrar mais produtos
-        partes.append("melhores ofertas")
-    else:
-        if max_p < 5000:
-            partes.append(f"de {int(min_p)} a {int(max_p)} reais")
+  if filtro_extra.strip():
+    partes.append(filtro_extra.strip())
 
-    # Adição inteligente de termos baseados nas escolhas do usuário
-    if avaliacao != "Qualquer":
-        partes.append(avaliacao.lower())
+  consulta_limpa = " ".join(partes)
+  query_encoded = quote_plus(consulta_limpa)
+  slug_ml = query_encoded.replace("+", "-")
 
-    if mais_vendido:
-        partes.append("mais vendido")
+  # Cálculo da faixa de preço (com expansão automática na tentativa 2)
+  min_p, max_p = faixa_preco
+  aplicar_preco = True
 
-    if recomendado:
-        partes.append("destaque")
+  if tentativa == 2:
+    min_p = max(0, int(min_p * 0.7))
+    max_p = int(max_p * 1.4)
+  elif tentativa >= 3:
+    aplicar_preco = False
 
-    consulta = " ".join(partes)
-    query_encoded = quote_plus(consulta)
+  # --- 1. URL DA AMAZON (com parâmetros nativos de Estrelas e Preço) ---
+  amazon_params = [f"k={query_encoded}"]
 
-    url_amazon = f"https://www.amazon.com.br/s?k={query_encoded}"
-    url_ml = f"https://lista.mercadolivre.com.br/{query_encoded.replace('+', '-')}"
+  if avaliacao in AMAZON_ESTRELAS_PARAM:
+    amazon_params.append(AMAZON_ESTRELAS_PARAM[avaliacao])
 
-    return consulta, url_amazon, url_ml
+  if aplicar_preco:
+    amazon_params.append(f"low-price={int(min_p)}&high-price={int(max_p)}")
+
+  url_amazon = f"https://www.amazon.com.br/s?{'&'.join(amazon_params)}"
+
+  # --- 2. URL DO MERCADO LIVRE (com sufixos de rota nativos de Estrelas e Preço) ---
+  ml_sufixos = ""
+  if aplicar_preco:
+    ml_sufixos += f"_PriceRange_{int(min_p)}-{int(max_p)}"
+
+  if avaliacao in ML_ESTRELAS_SUFIXO:
+    ml_sufixos += ML_ESTRELAS_SUFIXO[avaliacao]
+
+  url_ml = f"https://lista.mercadolivre.com.br/{slug_ml}{ml_sufixos}"
+
+  return consulta_limpa, url_amazon, url_ml
 
 
 @st.cache_resource
 def carregar_modelo_e_colunas():
-    if not os.path.exists("modelo_natal.pkl") or not os.path.exists("colunas.pkl"):
-        return None, None
-    return joblib.load("modelo_natal.pkl"), joblib.load("colunas.pkl")
+  if not os.path.exists("modelo_natal.pkl") or not os.path.exists(
+      "colunas.pkl"
+  ):
+    return None, None
+  return joblib.load("modelo_natal.pkl"), joblib.load("colunas.pkl")
 
 
 modelo, colunas_treino = carregar_modelo_e_colunas()
 
 if modelo is None or colunas_treino is None:
-    st.error("⚠️ Arquivos `modelo_natal.pkl` ou `colunas.pkl` não encontrados.")
-    st.stop()
+  st.error("⚠️ Arquivos `modelo_natal.pkl` ou `colunas.pkl` não encontrados.")
+  st.stop()
 
 # Formulário principal de Perfil e Filtros Avançados
 with st.container(border=True):
-    st.subheader("🎯 Perfil da Pessoa Presenteada & Filtros de Busca")
-    
-    col1, col2, col3, col4 = st.columns([1, 1, 1.2, 1.2])
+  st.subheader("🎯 Perfil da Pessoa Presenteada & Filtros de Busca")
 
-    with col1:
-        genero = st.selectbox("Gênero", ["Masculino", "Feminino"])
+  col1, col2, col3, col4 = st.columns([1, 1, 1.2, 1.2])
 
-    with col2:
-        idade = st.slider("Idade", min_value=15, max_value=80, value=28)
+  with col1:
+    genero = st.selectbox("Gênero", ["Masculino", "Feminino"])
 
-    with col3:
-        categoria = st.selectbox(
-            "Gosto Pessoal",
-            [
-                "Tecnologia",
-                "Perfumes e Beleza",
-                "Esportes",
-                "Roupas",
-                "Acessórios",
-            ],
-        )
+  with col2:
+    idade = st.slider("Idade", min_value=15, max_value=80, value=28)
 
-    with col4:
-        filtro_extra = st.text_input(
-            "Refinar busca (opcional)",
-            placeholder="Ex: sem fio, corrida, couro...",
-        )
-
-    st.markdown("---")
-    
-    # Camada de Preços e Filtros de Qualidade
-    f_col1, f_col2, f_col3, f_col4 = st.columns([1.5, 1, 1, 1])
-    
-    with f_col1:
-        faixa_preco = st.slider(
-            "Faixa de Preço (R$)",
-            min_value=20,
-            max_value=2000,
-            value=(50, 300),
-            step=20
-        )
-
-    with f_col2:
-        avaliacao = st.selectbox(
-            "Avaliação Mínima",
-            ["Qualquer", "4 Estrelas ou mais", "5 Estrelas"]
-        )
-
-    with f_col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        mais_vendido = st.checkbox("🔥 Mais Vendidos")
-
-    with f_col4:
-        st.markdown("<br>", unsafe_allow_html=True)
-        recomendado = st.checkbox("⭐ Recomendados")
-
-    # Opção para o usuário escolher expansão automática se não encontrar
-    expandir_busca = st.checkbox(
-        "Ampliar automaticamente os critérios de preço caso os produtos exatos fiquem escassos",
-        value=True
+  with col3:
+    categoria = st.selectbox(
+        "Gosto Pessoal",
+        [
+            "Tecnologia",
+            "Perfumes e Beleza",
+            "Esportes",
+            "Roupas",
+            "Acessórios",
+        ],
     )
 
-    gerar = st.button("🎁 Sugerir Presentes Inteligentes", type="primary", use_container_width=True)
+  with col4:
+    filtro_extra = st.text_input(
+        "Refinar busca (opcional)",
+        placeholder="Ex: sem fio, corrida, couro...",
+    )
+
+  st.markdown("---")
+
+  # Camada de Preços e Filtro de Estrelas
+  f_col1, f_col2 = st.columns([1.8, 1.2])
+
+  with f_col1:
+    faixa_preco = st.slider(
+        "Faixa de Preço (R$)",
+        min_value=20,
+        max_value=2000,
+        value=(50, 300),
+        step=20,
+    )
+
+  with f_col2:
+    avaliacao = st.selectbox(
+        "⭐ Avaliação Mínima do Cliente",
+        [
+            "Qualquer",
+            "5 Estrelas",
+            "4 Estrelas ou mais",
+            "3 Estrelas ou mais",
+            "2 Estrelas ou mais",
+            "1 Estrela ou mais",
+        ],
+        index=2,  # Padrão: 4 Estrelas ou mais
+    )
+
+  # Opção para o usuário escolher expansão automática se não encontrar
+  expandir_busca = st.checkbox(
+      "Ampliar automaticamente a faixa de preço caso os produtos exatos fiquem"
+      " escassos",
+      value=True,
+  )
+
+  gerar = st.button(
+      "🎁 Sugerir Presentes Inteligentes",
+      type="primary",
+      use_container_width=True,
+  )
 
 if gerar:
-    entrada_df = pd.DataFrame(
-        [[idade, genero, categoria]],
-        columns=["Age", "Gender", "Category"],
+  entrada_df = pd.DataFrame(
+      [[idade, genero, categoria]],
+      columns=["Age", "Gender", "Category"],
+  )
+
+  entrada_encoded = pd.get_dummies(
+      entrada_df, columns=["Gender", "Category"], drop_first=False
+  ).reindex(columns=colunas_treino, fill_value=0)
+
+  probabilidades = modelo.predict_proba(entrada_encoded)[0]
+  classes = modelo.classes_
+
+  top_n = min(3, len(classes))
+  top_indices = probabilidades.argsort()[-top_n:][::-1]
+
+  st.subheader("✨ Top 3 Recomendações Baseadas em IA & Filtros")
+
+  if avaliacao != "Qualquer":
+    st.success(
+        f"⭐ Os links abaixo já abrem os sites com o filtro lateral de"
+        f" **{avaliacao}** e faixa de **R$ {faixa_preco[0]} a R$"
+        f" {faixa_preco[1]}** aplicados automaticamente."
     )
 
-    entrada_encoded = pd.get_dummies(
-        entrada_df, columns=["Gender", "Category"], drop_first=False
-    ).reindex(columns=colunas_treino, fill_value=0)
+  cols_resultado = st.columns(top_n)
 
-    probabilidades = modelo.predict_proba(entrada_encoded)[0]
-    classes = modelo.classes_
+  for rank, idx in enumerate(top_indices, start=1):
+    item_key = classes[idx]
+    prob_pct = probabilidades[idx] * 100
 
-    top_n = min(3, len(classes))
-    top_indices = probabilidades.argsort()[-top_n:][::-1]
+    info = CATALOGO.get(
+        item_key,
+        {
+            "nome": item_key,
+            "termo_busca": item_key.lower(),
+            "imagem": "https://via.placeholder.com/400x300?text=Presente",
+        },
+    )
 
-    st.subheader("✨ Top 3 Recomendações Baseadas em IA & Filtros")
-    
-    if expandir_busca:
-        st.info("ℹ️ Sistema configurado com expansão inteligente ativa: caso o orçamento exato seja restrito, os parâmetros de busca se ajustam automaticamente para encontrar opções equivalentes.")
+    # Tentativa principal com os filtros escolhidos pelo usuário
+    consulta_usada, link_amazon, link_ml = gerar_links_busca_avancada(
+        info["termo_busca"],
+        genero,
+        filtro_extra,
+        faixa_preco,
+        avaliacao,
+        tentativa=1,
+    )
 
-    cols_resultado = st.columns(top_n)
-
-    for rank, idx in enumerate(top_indices, start=1):
-        item_key = classes[idx]
-        prob_pct = probabilidades[idx] * 100
-
-        info = CATALOGO.get(
-            item_key,
-            {
-                "nome": item_key,
-                "termo_busca": item_key.lower(),
-                "imagem": "https://via.placeholder.com/400x300?text=Presente",
-            },
+    with cols_resultado[rank - 1]:
+      with st.container(border=True):
+        st.image(info["imagem"], use_container_width=True)
+        st.markdown(f"### {rank}º · {info['nome']}")
+        st.caption(f"Termo pesquisado: *{consulta_usada}*")
+        st.progress(min(max(float(probabilidades[idx]), 0.0), 1.0))
+        st.write(f"**Probabilidade:** {prob_pct:.1f}%")
+        st.write(
+            f"💰 **Orçamento:** R$ {faixa_preco[0]} - R$ {faixa_preco[1]} | ⭐"
+            f" **{avaliacao}**"
         )
 
-        # Tentativa principal com os filtros escolhidos pelo usuário
-        consulta_usada, link_amazon, link_ml = gerar_links_busca_avancada(
-            info["termo_busca"],
-            genero,
-            filtro_extra,
-            faixa_preco,
-            avaliacao,
-            mais_vendido,
-            recomendado,
-            tentativa=1
-        )
+        btn1, btn2 = st.columns(2)
+        with btn1:
+          st.link_button("🛒 Amazon", link_amazon, use_container_width=True)
+        with btn2:
+          st.link_button(
+              "🤝 Mercado Livre", link_ml, use_container_width=True
+          )
 
-        with cols_resultado[rank - 1]:
-            with st.container(border=True):
-                st.image(info["imagem"], use_container_width=True)
-                st.markdown(f"### {rank}º · {info['nome']}")
-                st.caption(f"Busca otimizada: *{consulta_usada}*")
-                st.progress(min(max(float(probabilidades[idx]), 0.0), 1.0))
-                st.write(f"**Probabilidade:** {prob_pct:.1f}%")
-                st.write(f"💰 **Orçamento Alvo:** R$ {faixa_preco[0]} - R$ {faixa_preco[1]}")
-
-                btn1, btn2 = st.columns(2)
-                with btn1:
-                    st.link_button("🛒 Amazon", link_amazon, use_container_width=True)
-                with btn2:
-                    st.link_button("🤝 Mercado Livre", link_ml, use_container_width=True)
-
-                # Se a expansão estiver ativa, oferecemos um link de busca secundário flexível (tentativa 2)
-                if expandir_busca:
-                    _, link_amazon_exp, link_ml_exp = gerar_links_busca_avancada(
-                        info["termo_busca"],
-                        genero,
-                        filtro_extra,
-                        faixa_preco,
-                        avaliacao,
-                        mais_vendido,
-                        recomendado,
-                        tentativa=2
-                    )
-                    with st.expander("🔍 Não encontrou? Tente busca ampliada"):
-                        st.markdown("Caso o valor informado seja muito restrito, utilize os links abaixo com margem estendida:")
-                        ex_b1, ex_b2 = st.columns(2)
-                        with ex_b1:
-                            st.link_button("Amazon (Ampla)", link_amazon_exp, use_container_width=True)
-                        with ex_b2:
-                            st.link_button("Mercado Livre (Ampla)", link_ml_exp, use_container_width=True)
+        # Se a expansão estiver ativa, oferecemos um link de busca secundário flexível (tentativa 2)
+        if expandir_busca:
+          _, link_amazon_exp, link_ml_exp = gerar_links_busca_avancada(
+              info["termo_busca"],
+              genero,
+              filtro_extra,
+              faixa_preco,
+              avaliacao,
+              tentativa=2,
+          )
+          min_exp = max(0, int(faixa_preco[0] * 0.7))
+          max_exp = int(faixa_preco[1] * 1.4)
+          with st.expander("🔍 Não encontrou? Tente busca ampliada"):
+            st.markdown(
+                f"Abre os sites mantendo **{avaliacao}**, mas ampliando o"
+                f" preço para **R$ {min_exp} – R$ {max_exp}**:"
+            )
+            ex_b1, ex_b2 = st.columns(2)
+            with ex_b1:
+              st.link_button(
+                  "Amazon (Ampla)", link_amazon_exp, use_container_width=True
+              )
+            with ex_b2:
+              st.link_button(
+                  "Mercado Livre (Ampla)", link_ml_exp, use_container_width=True
+              )
